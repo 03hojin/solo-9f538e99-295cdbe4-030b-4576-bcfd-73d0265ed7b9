@@ -3,15 +3,17 @@ from __future__ import annotations
 
 import httpx
 
+from . import config
+
 
 class SyncUnavailable(RuntimeError):
     pass
 
 
 class SyncClient:
-    def __init__(self, peer_api: str, timeout: float = 2.0):
+    def __init__(self, peer_api: str, timeout: float | None = None):
         self._base = peer_api.rstrip("/")
-        self._timeout = timeout
+        self._timeout = config.SYNC_TIMEOUT if timeout is None else timeout
 
     def _post(self, path: str, payload: dict) -> dict:
         try:

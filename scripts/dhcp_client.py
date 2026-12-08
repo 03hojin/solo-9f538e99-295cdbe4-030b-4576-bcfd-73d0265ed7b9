@@ -19,7 +19,7 @@ sys.path.insert(0, ".")
 from app import dhcp_codec as codec  # noqa: E402
 
 
-def exchange(server: str, port: int, packet: bytes, timeout: float = 3.0) -> dict:
+def exchange(server: str, port: int, packet: bytes, timeout: float = 8.0) -> dict:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.settimeout(timeout)
     try:
@@ -40,6 +40,7 @@ def main() -> int:
     ap.add_argument("--mac", required=True)
     ap.add_argument("--requested-ip", default=None)
     ap.add_argument("--xid", type=lambda x: int(x, 0), default=None)
+    ap.add_argument("--timeout", type=float, default=8.0, help="单次应答超时秒数（慢借址可调大）")
     args = ap.parse_args()
 
     mac = codec.normalize_mac(args.mac)
@@ -47,7 +48,7 @@ def main() -> int:
 
     def send(mtype: int, options: dict | None = None, use_xid: int | None = None) -> dict:
         pkt = codec.encode(msg_type=mtype, xid=use_xid or xid, chaddr=mac, options=options or {})
-        return exchange(args.server, args.port, pkt)
+        return exchange(args.server, args.port, pkt, timeout=args.timeout)
 
     if args.action == "discover":
         resp = send(codec.MSG_DISCOVER)

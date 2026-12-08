@@ -1,8 +1,8 @@
 """端到端测试：真实 uvicorn 双进程 + 真实 UDP 报文（DISCOVER/OFFER/REQUEST/ACK）。"""
 from __future__ import annotations
 
+import asyncio
 import os
-import socket
 import subprocess
 import sys
 import time
@@ -12,7 +12,9 @@ import httpx
 import pytest
 
 from app import dhcp_codec as codec
-from scripts.udp_probe import full_handshake, renew, release
+from scripts.udp_probe import (
+    discover_udp, full_handshake, release, renew, request_udp,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 A_HTTP, B_HTTP = "http://127.0.0.1:9101", "http://127.0.0.1:9102"
@@ -42,6 +44,7 @@ def servers(tmp_path_factory):
     env["PYTHONPATH"] = os.pathsep.join([str(ROOT), *extra_paths])
     common = {
         "LEASE_TTL": "120",
+        "SYNC_TIMEOUT": "10",  # 慢借址测试需要容纳秒级延迟
     }
     procs = []
     logs = []
@@ -165,10 +168,148 @@ def test_06_internal_endpoints_blocked_while_partitioned(servers):
 
 
 def test_07_available_list_reflects_state(servers):
-    sa, sb = _get(A_HTTP, "/status"), _get(B_HTTP, "/status")
+    sa = _get(A_HTTP, "/status")
+    _get(B_HTTP, "/status")  # 两侧 /status 均应可访问
     assert "available" in sa and isinstance(sa["available"], list)
     # 可发集合中的地址确实没有有效租约
     leased = {l["ip"] for l in sa["leases"] if l["active"]}
     assert set(sa["available"]).isdisjoint(leased)
     # 失败原因字典完整可读
     assert "POOL_EXHAUSTED" in sa["reasons"]
+
+
+# ---------------------------------------------------------------------------
+# 慢借址流程改造的真实 UDP 端到端验证（续租先回包 / 借址晚到 / 借址失败 / 并发不重址）
+# ---------------------------------------------------------------------------
+
+def _exhaust_a_over_udp(prefix: str) -> list[str]:
+    """通过真实 UDP 发完 A 当前全部可发地址，返回占用终端的 MAC 列表。"""
+    free = _get(A_HTTP, "/status")["available"]
+    macs = []
+    for i, _ip in enumerate(free):
+        mac = f"02:00:eb:{prefix}:{i:02x}:01"
+        offer, ack = full_handshake(A_UDP, mac)
+        assert offer == ack and offer != "NAK"
+        macs.append(mac)
+    assert _get(A_HTTP, "/status")["available"] == []
+    return macs
+
+
+def _reset_drill_state() -> None:
+    """用例间复位：解除故障/延迟/断链，释放两侧全部有效租约，恢复初始可发集合。"""
+    for base in (A_HTTP, B_HTTP):
+        _post(base, "/control/borrow-fault", {"enabled": False})
+        _post(base, "/control/borrow-delay", {"seconds": 0})
+        _post(base, "/control/link", {"online": True})
+    time.sleep(0.3)  # 等后台对账收敛 holder 视图
+    for base, udp in ((A_HTTP, A_UDP), (B_HTTP, B_UDP)):
+        macs = [l["mac"] for l in _get(base, "/status")["leases"] if l["active"]]
+        for mac in macs:
+            release(udp, mac)
+    assert _get(A_HTTP, "/status")["available"], "复位后 A 应恢复可发地址"
+
+
+def test_08_udp_slow_borrow_renew_ack_first_and_spare_address_pooled(servers):
+    _reset_drill_state()
+    # B 作为出借方，借址应答延迟 0.8s
+    _post(B_HTTP, "/control/borrow-delay", {"seconds": 0.8})
+    macs = _exhaust_a_over_udp("08")
+    renew_mac = macs[0]
+    renew_ip = _get(A_HTTP, f"/dhcp/lease/{renew_mac}")["lease"]["ip"]
+    new_mac = "02:00:eb:08:99:01"
+
+    async def scenario():
+        t0 = time.monotonic()
+        discover_task = asyncio.create_task(asyncio.to_thread(discover_udp, A_UDP, new_mac))
+        await asyncio.sleep(0.2)
+        assert _get(A_HTTP, "/status")["borrow_in_flight"] >= 1
+        # 借址等待期间，持有效租约终端的续租 ACK 立即返回
+        t_renew = time.monotonic()
+        rn = await asyncio.to_thread(renew, A_UDP, renew_mac)
+        renew_elapsed = time.monotonic() - t_renew
+        # 同时释放一个本端地址，等待中的新终端经 REQUEST 确认该地址（获得有效租约）
+        await asyncio.to_thread(release, A_UDP, renew_mac)
+        ack = await asyncio.to_thread(request_udp, A_UDP, new_mac, renew_ip)
+        offer = await discover_task  # 借址随后才晚到
+        total = time.monotonic() - t0
+        return rn, ack, offer, renew_elapsed, total
+
+    rn, ack, offer, renew_elapsed, total = asyncio.run(scenario())
+    # 续租 ACK 先于慢借址应答返回，且不被 0.8s 延迟阻塞
+    assert rn["msg_type"] == codec.MSG_ACK and rn["yiaddr"] == renew_ip
+    assert renew_elapsed < 0.5 < total
+    # 新终端在借址返回前已持有有效租约
+    assert ack["msg_type"] == codec.MSG_ACK and ack["yiaddr"] == renew_ip
+    # 借址晚到：OFFER 沿用该终端已有租约，而不是使用借来的地址
+    assert offer["msg_type"] == codec.MSG_OFFER and offer["yiaddr"] == renew_ip
+    # 借来但没用上的空闲地址留在 A 可发池（10.0.0.16-20 归 B，A 自有为 11-15）
+    available_a = _get(A_HTTP, "/status")["available"]
+    assert len(available_a) == 1 and available_a[0] in {
+        f"10.0.0.{i}" for i in range(16, 21)}
+    # 该终端只有一份有效租约
+    leases = [l for l in _get(A_HTTP, "/status")["leases"]
+              if l["mac"] == new_mac and l["active"]]
+    assert len(leases) == 1 and leases[0]["ip"] == renew_ip
+
+    _post(B_HTTP, "/control/borrow-delay", {"seconds": 0})
+    for mac in macs[1:] + [new_mac]:
+        release(A_UDP, mac)
+
+
+def test_09_udp_borrow_failure_fallback_then_nak(servers):
+    _reset_drill_state()
+    # 故障在发起前打开（路由先检查故障再 sleep）；延迟保证借址请求在途，
+    # 使本端释放能在失败应答返回前发生
+    _post(B_HTTP, "/control/borrow-delay", {"seconds": 1.0})
+    _post(B_HTTP, "/control/borrow-fault", {"enabled": True})
+    macs = _exhaust_a_over_udp("09")
+    freed_mac = macs[0]
+    freed_ip = _get(A_HTTP, f"/dhcp/lease/{freed_mac}")["lease"]["ip"]
+    fallback_mac = "02:00:eb:09:99:01"
+
+    async def scenario():
+        task = asyncio.create_task(asyncio.to_thread(discover_udp, A_UDP, fallback_mac))
+        await asyncio.sleep(0.25)
+        assert _get(A_HTTP, "/status")["borrow_in_flight"] >= 1
+        await asyncio.to_thread(release, A_UDP, freed_mac)
+        return await task
+
+    # 借址失败，但等待期间本端空出地址 -> 用届时本端可发地址
+    offer = asyncio.run(scenario())
+    assert offer["msg_type"] == codec.MSG_OFFER and offer["yiaddr"] == freed_ip
+    # 仍无地址才按原规则 NAK
+    nak = discover_udp(A_UDP, "02:00:eb:09:99:02")
+    assert nak["msg_type"] == codec.MSG_NAK
+
+    _post(B_HTTP, "/control/borrow-fault", {"enabled": False})
+    _post(B_HTTP, "/control/borrow-delay", {"seconds": 0})
+    for mac in macs[1:] + [fallback_mac]:
+        release(A_UDP, mac)
+
+
+def test_10_udp_concurrent_borrowers_get_distinct_addresses(servers):
+    _reset_drill_state()
+    _post(B_HTTP, "/control/borrow-delay", {"seconds": 0.3})
+    _exhaust_a_over_udp("0a")
+    b_free = _get(B_HTTP, "/status")["available"]
+    n = min(3, len(b_free))
+    macs = [f"02:00:eb:0a:99:{i:02x}" for i in range(1, n + 1)]
+
+    async def scenario():
+        return await asyncio.gather(*(
+            asyncio.to_thread(discover_udp, A_UDP, m) for m in macs
+        ))
+
+    pkts = asyncio.run(scenario())
+    ips = [p["yiaddr"] for p in pkts]
+    assert all(p["msg_type"] == codec.MSG_OFFER for p in pkts)
+    assert len(set(ips)) == n  # 同一地址不会发给两台
+    for mac, ip in zip(macs, ips):
+        assert _get(A_HTTP, f"/dhcp/lease/{mac}")["lease"]["ip"] == ip
+    active_ips = [l["ip"] for l in _get(A_HTTP, "/status")["leases"] if l["active"]]
+    assert len(active_ips) == len(set(active_ips))
+
+    _post(B_HTTP, "/control/borrow-delay", {"seconds": 0})
+    for lease in _get(A_HTTP, "/status")["leases"]:
+        if lease["mac"].startswith("02:00:eb:0a:") and lease["active"]:
+            release(A_UDP, lease["mac"])

@@ -6,12 +6,18 @@ cd "$(dirname "$0")/.."
 export PYTHONPATH="${PYTHONPATH:-}:$(pwd)"
 mkdir -p data
 
+# 慢借址演示：BORROW_DELAY_SECONDS=1.5 bash scripts/run_local.sh
+export BORROW_DELAY_SECONDS="${BORROW_DELAY_SECONDS:-0}"
+export SYNC_TIMEOUT="${SYNC_TIMEOUT:-2.0}"
+
 SERVER_ID=A \
 PEER_API=http://127.0.0.1:9102 \
 PEER_DOCS_URL=http://127.0.0.1:9102/docs \
 SERVER_IP=10.0.0.1 \
 UDP_PORT=6767 \
 DB_PATH=data/dhcp-a.db \
+BORROW_DELAY_SECONDS="$BORROW_DELAY_SECONDS" \
+SYNC_TIMEOUT="$SYNC_TIMEOUT" \
 python3 -m uvicorn app.main:app --host 127.0.0.1 --port 9101 &
 PID_A=$!
 
@@ -21,6 +27,8 @@ PEER_DOCS_URL=http://127.0.0.1:9101/docs \
 SERVER_IP=10.0.0.2 \
 UDP_PORT=6768 \
 DB_PATH=data/dhcp-b.db \
+BORROW_DELAY_SECONDS="$BORROW_DELAY_SECONDS" \
+SYNC_TIMEOUT="$SYNC_TIMEOUT" \
 python3 -m uvicorn app.main:app --host 127.0.0.1 --port 9102 &
 PID_B=$!
 

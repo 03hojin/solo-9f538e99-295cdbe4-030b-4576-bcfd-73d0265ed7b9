@@ -55,6 +55,14 @@ class ReconcileReq(BaseModel):
     addresses: list[dict] = []
 
 
+class BorrowDelayReq(BaseModel):
+    seconds: float = Field(..., ge=0, examples=[1.5], description="本端应答借址前的注入延迟秒数，0 关闭")
+
+
+class BorrowFaultReq(BaseModel):
+    enabled: bool = Field(..., description="true=本端应答借址直接失败，false=恢复正常")
+
+
 _bg_tasks: set[asyncio.Task] = set()
 
 
@@ -213,11 +221,29 @@ async def control_events(limit: int = 30) -> dict:
     return {"events": engine.events(limit)}
 
 
+@app.post("/control/borrow-delay", tags=["演练控制"])
+async def control_borrow_delay(req: BorrowDelayReq) -> dict:
+    """运行期注入慢借址延迟：本端作为出借方应答 /internal/borrow 前先 sleep。"""
+    return engine.set_borrow_delay(req.seconds)
+
+
+@app.post("/control/borrow-fault", tags=["演练控制"])
+async def control_borrow_fault(req: BorrowFaultReq) -> dict:
+    """运行期注入/解除借址故障：开启后对端来借址会收到 500，模拟借址失败。"""
+    return engine.set_borrow_fault(req.enabled)
+
+
 # ---------------- 内部同步接口（断链时 503） ----------------
 @app.post("/internal/borrow", include_in_schema=False)
 async def internal_borrow(req: BorrowReq) -> dict:
     _check_link()
-    return engine.internal_borrow(req.server_id, req.wanted_ip)
+    # internal_borrow 内含可注入的 sleep（慢借址演示），放工作线程执行，
+    # 避免长时间阻塞事件循环、拖慢本端并发的续租 ACK
+    result = await asyncio.to_thread(engine.internal_borrow, req.server_id, req.wanted_ip)
+    # 慢失败也走完整等待窗口：sleep 结束后再判定故障注入
+    if engine._borrow_fault:  # noqa: SLF001 - 演练故障注入点
+        raise HTTPException(status_code=500, detail="借址故障注入：出借方暂时无法应答")
+    return result
 
 
 @app.post("/internal/return", include_in_schema=False)

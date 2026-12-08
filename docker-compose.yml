@@ -11,6 +11,10 @@ services:
       UDP_PORT: "6767"
       DB_PATH: /data/dhcp-a.db
       LEASE_TTL: "120"
+      SYNC_TIMEOUT: "2.0"
+      # 慢借址演示开关：0 关闭；演练时可经 POST /control/borrow-delay 运行期打开，
+      # 也可直接在此改成例如 "1.5" 让 A 向 B 借址时固定等待 1.5 秒
+      BORROW_DELAY_SECONDS: "0"
     volumes:
       - data-a:/data
     ports:
@@ -31,6 +35,9 @@ services:
       UDP_PORT: "6767"
       DB_PATH: /data/dhcp-b.db
       LEASE_TTL: "120"
+      SYNC_TIMEOUT: "2.0"
+      # 慢借址演示：B 作为出借方，打开后 A 的借址请求会在此等待指定秒数才应答
+      BORROW_DELAY_SECONDS: "0"
     volumes:
       - data-b:/data
     ports:

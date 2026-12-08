@@ -34,11 +34,17 @@ UDP_PORT: int = _int("UDP_PORT", 6767)
 #: 对端内部同步 API 地址（docker 网络内的服务名）
 PEER_API: str = os.environ.get("PEER_API", "http://server-b:8000")
 
+#: 内部同步 HTTP 超时（秒）
+SYNC_TIMEOUT: float = float(os.environ.get("SYNC_TIMEOUT", "2.0"))
+
+#: 慢借址注入：本端作为出借方应答 /internal/borrow 前先延迟这么多秒（0=关闭）
+BORROW_DELAY_SECONDS: float = float(os.environ.get("BORROW_DELAY_SECONDS", "0"))
+
 #: SQLite 数据库文件
 DB_PATH: str = os.environ.get("DB_PATH", f"/data/dhcp-{SERVER_ID.lower()}.db")
 
 #: 对端在 DHCP 报文 server-id 选项中使用的地址
-SERVER_IP: str = os.environ.get("SERVER_IP", f"10.0.0.1" if SERVER_ID == "A" else "10.0.0.2")
+SERVER_IP: str = os.environ.get("SERVER_IP", "10.0.0.1" if SERVER_ID == "A" else "10.0.0.2")
 
 #: 根页面跳转用的对端浏览器入口（docker-compose 里映射到宿主的端口）
 PEER_DOCS_URL: str = os.environ.get("PEER_DOCS_URL", "/peer-docs/")
